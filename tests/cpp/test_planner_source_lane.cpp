@@ -509,4 +509,76 @@ TEST(PlannerSourceLane, Pr1aOriginalOnlyReceiptIsSufficient) {
     EXPECT_EQ(r.receipt.sufficiency_status, Sufficiency::SUFFICIENT);
 }
 
+
+TEST(PlannerSourceLane, PayloadLookupIsOncePerEngramPerQueryAndNeverCrossQuery) {
+    Rig rig;
+    auto& conn = rig.adapter->connection();
+    for (const std::string id : {"engram-a", "engram-b"}) {
+        seed_engram(conn, id, {{"alice", "alpha"}, {"alice", "another"}});
+        grant_presence(*rig.adapter, id, {"alice", "cog-self"});
+    }
+    class InterleavedIndex final : public vector::SourceVectorIndex {
+    public:
+        void upsert(persistence::Connection&, const vector::SourceUnitKey&, const vector::SourceUnitMeta&,
+                    const std::vector<float>&, std::string_view, int) override {}
+        void erase(persistence::Connection&, std::string_view, std::string_view) override {}
+        std::vector<vector::SourceVectorHit> search(persistence::Connection&, const std::vector<float>&,
+                                                   int, const vector::SourceSearchScope&) override {
+            std::vector<vector::SourceVectorHit> hits;
+            for (const std::string clause : {"c0", "c1"}) {
+                for (const std::string id : {"engram-a", "engram-b"}) {
+                    vector::SourceVectorHit hit;
+                    hit.engram_ref = id; hit.clause_id = clause; hit.score = 0.9;
+                    hit.speaker = "alice"; hit.session_id = "scene-1";
+                    hits.push_back(std::move(hit));
+                }
+            }
+            return hits;
+        }
+    } index;
+    auto query = rig.query(); query.text = "alpha";
+    query.source_lane = rig.deps(); query.source_lane->index = &index;
+    int loads = 0;
+    sqlite3_trace_v2(conn.raw(), SQLITE_TRACE_STMT,
+        [](unsigned, void* ctx, void* statement, void*) {
+            const std::string sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql.starts_with("SELECT payload_inline, created_at FROM engrams")) ++*static_cast<int*>(ctx);
+            return 0;
+        }, &loads);
+    const auto first = rig.planner.run(query);
+    ASSERT_EQ(first.source_entries.size(), 4U);
+    EXPECT_EQ(loads, 2);
+    loads = 0;
+    const auto again = rig.planner.run(query);
+    EXPECT_EQ(first.context_pack, again.context_pack);
+    EXPECT_EQ(loads, 2);
+    // An erasure between queries must not reuse any cached source text.
+    ASSERT_TRUE(exec(conn, "UPDATE engrams SET erased_at='2026-12-01' WHERE id='engram-a'"));
+    const auto erased = rig.planner.run(query);
+    EXPECT_EQ(erased.source_entries.size(), 2U);
+    for (const auto& entry : erased.source_entries) EXPECT_EQ(entry.engram_ref, "engram-b");
+    sqlite3_trace_v2(conn.raw(), 0, nullptr, nullptr);
+}
+
+TEST(PlannerSourceLane, OnlineRouterReleasesCandidateAndByteLimits) {
+    Rig rig;auto& conn=rig.adapter->connection();
+    std::vector<Turn> turns;
+    for(int i=0;i<40;++i) turns.push_back({"alice","alpha "+std::to_string(i)+" "+std::string(1000,'z')});
+    seed_engram(conn,"router-source",turns);
+    const auto query_embedding=rig.embedder.embed("alpha").vector;
+    embed_engram(conn,rig.source_index,"router-source",query_embedding);
+    cognizer::KnowledgeFrontier frontier(*rig.adapter);
+    frontier.record_presence_from_statement("default",{"cog-self"},"router-source","2026-01-01T00:00:00Z",conn);
+    auto q=rig.query();q.text="alpha";auto lane=rig.deps();
+    lane.k_source=30;lane.k_max=40;lane.chunk_byte_budget=32000;
+    q.source_lane=lane;const auto baseline=rig.planner.run(q);
+    EXPECT_LE(baseline.source_entries.size(),30U);
+    lane.budget_router_enabled=true;lane.budget_router_alpha=100000;
+    lane.budget_router_hard_cap=64000;q.source_lane=lane;
+    const auto routed=rig.planner.run(q);
+    EXPECT_EQ(routed.receipt.source_candidates,40);
+    EXPECT_GT(routed.source_entries.size(),30U);
+    EXPECT_LE(routed.context_pack.size(),64000U);
+    EXPECT_TRUE(routed.receipt.source_degraded_reason.empty());
+}
 }  // namespace starling::retrieval

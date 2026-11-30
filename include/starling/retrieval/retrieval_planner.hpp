@@ -43,6 +43,11 @@ struct SourceLaneDeps {
     int         k_source = 30;
     int         k_max = 200;        // 迭代回填的硬上限
     int         chunk_byte_budget = 32000;   // 与 k_source 同源，见上
+    bool budget_router_enabled = false;
+    double budget_router_alpha = 10000.0; // frozen development calibration; never fit on a test batch
+    std::size_t budget_router_b_min = 26000;
+    std::size_t budget_router_b_max = 128000;
+    std::size_t budget_router_hard_cap = 128000;
 };
 
 struct PlannerQuery {
@@ -55,6 +60,7 @@ struct PlannerQuery {
     std::string predicate;               // 结构化提示(可空)
     std::string target;                  // BELIEF_OF_OTHER/META_BELIEF/COMMON_GROUND 对方
     std::string as_of_iso8601;
+    bool bound_statements_by_as_of = false;
     int k = 10;
     std::string trace_id;
     std::string query_id;
@@ -64,6 +70,10 @@ struct PlannerQuery {
     AbstentionConfig abstention;
     std::optional<TemporalEvidenceRequest> temporal_evidence; // 默认关闭，只读来源顺序视图。
     std::optional<SourceLaneDeps>          source_lane;       // 默认 nullopt = 左脑关闭
+    bool include_episode_gists = false; // left P3 opt-in
+    std::size_t gist_top_k = 10;
+    std::size_t gist_byte_cap = 0; // 0 = 25% of total lane bytes; larger values are clamped
+    bool annotate_state_chains = false; // non-destructive P2 opt-in
 };
 
 struct PlannerEntryOut {
