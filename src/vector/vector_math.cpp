@@ -17,6 +17,55 @@ double cosine(const std::vector<float>& a, const std::vector<float>& b) {
     return dot / (std::sqrt(na) * std::sqrt(nb));
 }
 
+std::vector<double> normalized_doubles(const std::vector<float>& vector) {
+    double norm=0;
+    for (float element : vector) {
+        if (!std::isfinite(element)) {
+            return {};
+        }
+        norm += double(element) * element;
+    }
+    const double scale=norm==0?0:1/std::sqrt(norm);
+    std::vector<double> out;
+    out.reserve(vector.size());
+    for (float element : vector) {
+        out.push_back(double(element) * scale);
+    }
+    return out;
+}
+double NormalizedVectorCache::score(const std::vector<double>& query,const std::string& blob) {
+    if (query.empty() || blob.size() != query.size() * sizeof(float)) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto cached = normalized_.find(blob);
+    if (cached == normalized_.end()) {
+        const std::size_t cost=blob.size()+query.size()*sizeof(double)+128;
+        constexpr std::size_t cap = std::size_t{128} * 1024U * 1024U;
+        if(bytes_>cap || cost>cap-bytes_) {normalized_.clear();bytes_=0;}
+        if(cost>cap) {
+            const auto vector=normalized_doubles(from_blob(blob));double dot=0;
+            if (vector.size() != query.size()) {
+                return 0;
+            }
+            for (std::size_t i = 0; i < query.size(); ++i) {
+                dot += query[i] * vector[i];
+            }
+            return dot;
+        }
+        cached = normalized_.emplace(blob, normalized_doubles(from_blob(blob))).first;
+        bytes_+=cost;
+    }
+    if (cached->second.size() != query.size()) {
+        return 0;
+    }
+    double dot=0;
+    for (std::size_t i = 0; i < query.size(); ++i) {
+        dot += query[i] * cached->second[i];
+    }
+    return dot;
+}
+
 std::string to_blob(const std::vector<float>& v) {
     std::string out;
     out.resize(v.size() * sizeof(float));

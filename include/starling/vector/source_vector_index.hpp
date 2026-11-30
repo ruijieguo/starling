@@ -9,6 +9,7 @@
 // speaker/session_id/observed_at 等权威元数据在 source_unit_meta。检索因此是一次
 // JOIN，而不是从单表取。
 #pragma once
+#include "starling/vector/vector_math.hpp"
 
 #include "starling/persistence/connection.hpp"
 
@@ -54,6 +55,7 @@ struct SourceSearchScope {
     std::set<std::string>    visible_engrams;
     std::string              as_of;                // ISO-8601；空 = 不做时间上界
     bool                     include_unknown_time = false;  // observed_at IS NULL 是否参与
+    std::vector<std::string> audience;             // Non-empty => unit audience_json must cover audience before top_k
 };
 
 class SourceVectorIndex {
@@ -85,6 +87,7 @@ public:
 // SQLite 后端：全量扫描 + 排序。与 SqliteBlobVectorIndex 同构，是已知的
 // 扩展性上限——延迟随 unit 数线性增长，验收时必须记录曲线（§5.2）。
 class SqliteSourceVectorIndex : public SourceVectorIndex {
+    NormalizedVectorCache normalized_cache_;
 public:
     void upsert(persistence::Connection& conn, const SourceUnitKey& key,
                 const SourceUnitMeta& meta, const std::vector<float>& vec,

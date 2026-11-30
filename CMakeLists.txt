@@ -60,6 +60,7 @@ add_library(starling_core STATIC)
 set_target_properties(starling_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(starling_core PUBLIC include)
 target_sources(starling_core PRIVATE
+    src/security/reader_policy.cpp
     src/preflight.cpp
     src/final_query_assertion.cpp
     src/runtime_health.cpp
@@ -114,7 +115,11 @@ target_sources(starling_core PRIVATE
     src/retrieval/semantic_retriever.cpp
     src/retrieval/affect_reranker.cpp
     src/retrieval/abstention.cpp
+    src/retrieval/budget_router.cpp
+    src/retrieval/episode_gist.cpp
+    src/retrieval/state_chain.cpp
     src/retrieval/context_pack.cpp
+    src/retrieval/authorized_turns.cpp
     src/retrieval/retrieval_planner.cpp
     src/retrieval/source_retriever.cpp
     src/retrieval/source_selection.cpp
@@ -159,6 +164,7 @@ target_sources(starling_core PRIVATE
     src/reconsolidation/plastic_window.cpp
     src/reconsolidation/arbitration.cpp
     src/reconsolidation/reconsolidation_engine.cpp
+    src/neocortex/latent_persona_tracker.cpp
     src/neocortex/persona_container.cpp
     src/neocortex/common_ground_container.cpp
     src/hippocampus/working_set.cpp
@@ -290,4 +296,14 @@ enable_testing()
 option(STARLING_BUILD_TESTS "Build C++ tests" ON)
 if(STARLING_BUILD_TESTS)
     add_subdirectory(tests/cpp)
+endif()
+
+# Cache-only read benchmark; built explicitly, never part of the default build.
+add_executable(starling_zero_llm_bench EXCLUDE_FROM_ALL bench/zero_llm_read.cpp)
+target_link_libraries(starling_zero_llm_bench PRIVATE starling_core)
+target_compile_options(starling_zero_llm_bench PRIVATE ${STARLING_WARNING_FLAGS})
+option(STARLING_BUILD_M123_EVAL "Build offline M1/M2/M3 evaluator" OFF)
+if(STARLING_BUILD_M123_EVAL)
+    add_executable(starling_m123_offline bench/m123_offline.cpp)
+    target_link_libraries(starling_m123_offline PRIVATE starling_core)
 endif()

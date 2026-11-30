@@ -99,7 +99,8 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("source_seed_max_context_bytes", &starling::retrieval::ObserverQuery::source_seed_max_context_bytes)
         .def_readwrite("source_dialogue_radius", &starling::retrieval::ObserverQuery::source_dialogue_radius)
         .def_readwrite("min_source_items", &starling::retrieval::ObserverQuery::min_source_items)
-        .def_readwrite("include_unknown_time", &starling::retrieval::ObserverQuery::include_unknown_time);
+        .def_readwrite("include_unknown_time", &starling::retrieval::ObserverQuery::include_unknown_time)
+        .def_readwrite("audience_parties", &starling::retrieval::ObserverQuery::audience_parties);
     py::class_<starling::retrieval::ObserverRetriever>(m, "ObserverRetriever")
         .def(py::init<starling::persistence::SqliteAdapter&,
                       starling::retrieval::SemanticRetriever&>(),
@@ -216,6 +217,8 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("source_degraded_reason",    &starling::retrieval::RetrievalReceipt::source_degraded_reason)
         .def_readonly("source_audience_mismatch",  &starling::retrieval::RetrievalReceipt::source_audience_mismatch)
         .def_readonly("frontier_visible_engrams",  &starling::retrieval::RetrievalReceipt::frontier_visible_engrams)
+        .def_readonly("review_requested_ids", &starling::retrieval::RetrievalReceipt::review_requested_ids)
+        .def_readonly("common_ground_degenerate", &starling::retrieval::RetrievalReceipt::common_ground_degenerate)
         .def_readonly("sufficiency_status",    &starling::retrieval::RetrievalReceipt::sufficiency_status)
         // P3.a1 planner 字段(纯增量;P1 路径默认空)。
         .def_readonly("querier",               &starling::retrieval::RetrievalReceipt::querier)
@@ -269,7 +272,8 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("as_of_iso8601",          &starling::retrieval::BasicRetrieverParams::as_of_iso8601)
         .def_readwrite("trace_id",               &starling::retrieval::BasicRetrieverParams::trace_id)
         .def_readwrite("query_id",               &starling::retrieval::BasicRetrieverParams::query_id)
-        .def_readwrite("apply_frontier_filter",  &starling::retrieval::BasicRetrieverParams::apply_frontier_filter);
+        .def_readwrite("apply_frontier_filter",  &starling::retrieval::BasicRetrieverParams::apply_frontier_filter)
+        .def_readwrite("audience_parties",       &starling::retrieval::BasicRetrieverParams::audience_parties);
 
     py::class_<starling::retrieval::BasicRetrieveResult>(m, "BasicRetrieveResult")
         .def_readonly("rows",    &starling::retrieval::BasicRetrieveResult::rows)
@@ -382,12 +386,18 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("model",             &starling::retrieval::SourceLaneDeps::model)
         .def_readonly("tau_source",        &starling::retrieval::SourceLaneDeps::tau_source)
         .def_readonly("k_max",             &starling::retrieval::SourceLaneDeps::k_max)
+        .def_readwrite("budget_router_enabled", &starling::retrieval::SourceLaneDeps::budget_router_enabled)
+        .def_readwrite("budget_router_alpha", &starling::retrieval::SourceLaneDeps::budget_router_alpha)
+        .def_readwrite("budget_router_b_min", &starling::retrieval::SourceLaneDeps::budget_router_b_min)
+        .def_readwrite("budget_router_b_max", &starling::retrieval::SourceLaneDeps::budget_router_b_max)
+        .def_readwrite("budget_router_hard_cap", &starling::retrieval::SourceLaneDeps::budget_router_hard_cap)
         .def_readonly("chunk_byte_budget", &starling::retrieval::SourceLaneDeps::chunk_byte_budget)
         .def_readonly("k_source",          &starling::retrieval::SourceLaneDeps::k_source);
 
     py::class_<starling::retrieval::PlannerQuery>(m, "PlannerQuery")
         .def(py::init<>())
         .def_readwrite("tenant_id",     &starling::retrieval::PlannerQuery::tenant_id)
+        .def_readwrite("audience_parties", &starling::retrieval::PlannerQuery::audience_parties)
         .def_readwrite("querier",       &starling::retrieval::PlannerQuery::querier)
         .def_readwrite("perspective",   &starling::retrieval::PlannerQuery::perspective)
         .def_readwrite("intent",        &starling::retrieval::PlannerQuery::intent)
@@ -396,6 +406,11 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readwrite("predicate",     &starling::retrieval::PlannerQuery::predicate)
         .def_readwrite("target",        &starling::retrieval::PlannerQuery::target)
         .def_readwrite("as_of_iso8601", &starling::retrieval::PlannerQuery::as_of_iso8601)
+        .def_readwrite("bound_statements_by_as_of", &starling::retrieval::PlannerQuery::bound_statements_by_as_of)
+        .def_readwrite("include_episode_gists", &starling::retrieval::PlannerQuery::include_episode_gists)
+        .def_readwrite("gist_top_k", &starling::retrieval::PlannerQuery::gist_top_k)
+        .def_readwrite("gist_byte_cap", &starling::retrieval::PlannerQuery::gist_byte_cap)
+        .def_readwrite("annotate_state_chains", &starling::retrieval::PlannerQuery::annotate_state_chains)
         .def_readwrite("k",             &starling::retrieval::PlannerQuery::k)
         .def_readwrite("trace_id",      &starling::retrieval::PlannerQuery::trace_id)
         .def_readwrite("query_id",      &starling::retrieval::PlannerQuery::query_id)
@@ -434,6 +449,10 @@ void bind_05_retrieval(pybind11::module_& m) {
         .def_readonly("context_pack", &starling::retrieval::PlannerResult::context_pack)
         .def_readonly("abstained",    &starling::retrieval::PlannerResult::abstained);
 
+    py::class_<starling::retrieval::RawFollowup>(m, "RawFollowup")
+        .def_readonly("turns", &starling::retrieval::RawFollowup::turns)
+        .def_readonly("steps", &starling::retrieval::RawFollowup::steps);
+
     py::class_<starling::retrieval::RetrievalPlanner>(m, "RetrievalPlanner")
         .def(py::init<starling::persistence::SqliteAdapter&,
                       starling::retrieval::SemanticRetriever&>(),
@@ -441,7 +460,41 @@ void bind_05_retrieval(pybind11::module_& m) {
              py::arg("adapter"), py::arg("semantic"))
         // fetch 含 embedder 网络调用 → 必须释放 GIL(GIL 纪律,test_gil_release 同族)。
         .def("run", &starling::retrieval::RetrievalPlanner::run,
-             py::arg("query"), py::call_guard<py::gil_scoped_release>());
+             py::arg("query"), py::call_guard<py::gil_scoped_release>())
+        .def("search_authorized_turns",
+             [](starling::retrieval::RetrievalPlanner& self,
+                const starling::retrieval::PlannerQuery& query,
+                const std::string& text, std::size_t limit) {
+                 return self.search_authorized_turns(query, text, limit);
+             },
+             py::arg("query"), py::arg("text"), py::arg("limit") = 20,
+             py::call_guard<py::gil_scoped_release>())
+        .def("expand_turn_window",
+             [](starling::retrieval::RetrievalPlanner& self,
+                const starling::retrieval::PlannerQuery& query,
+                const std::string& engram, const std::string& clause, int radius) {
+                 return self.expand_turn_window(query, engram, clause, radius);
+             },
+             py::arg("query"), py::arg("engram"), py::arg("clause"), py::arg("radius") = 2,
+             py::call_guard<py::gil_scoped_release>())
+        .def("trace_entity_timeline",
+             [](starling::retrieval::RetrievalPlanner& self,
+                const starling::retrieval::PlannerQuery& query,
+                const std::string& entity, std::size_t limit) {
+                 return self.trace_entity_timeline(query, entity, limit);
+             },
+             py::arg("query"), py::arg("entity"), py::arg("limit") = 20,
+             py::call_guard<py::gil_scoped_release>())
+        .def("followup_raw",
+             [](starling::retrieval::RetrievalPlanner& self,
+                const starling::retrieval::PlannerQuery& query,
+                const std::string& text, const std::string& engram,
+                const std::string& clause, std::size_t limit) {
+                 return self.followup_raw(query, text, engram, clause, limit);
+             },
+             py::arg("query"), py::arg("text"), py::arg("engram") = "",
+             py::arg("clause") = "", py::arg("limit") = 20,
+             py::call_guard<py::gil_scoped_release>());
 }
 
 }  // namespace starling::bindings

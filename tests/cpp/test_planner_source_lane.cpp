@@ -1,3 +1,4 @@
+#include "ifc2_fixture.hpp"
 // 形态 S §4.2-§4.5：planner 的左脑原文 lane。
 //
 // 钉住七件事：
@@ -74,7 +75,7 @@ struct Turn {
     std::string speaker = "alice";
     std::string text;
     std::string observed_at = kObserved;
-    std::vector<std::string> audience{"alice"};
+    std::vector<std::string> audience{"alice","cog-self"};
 };
 
 // 写入一组原话（走真实契约，拿到真实 clause_id 与 payload）。
@@ -466,6 +467,7 @@ PlannerResult pr1a_conflict_pack(Rig& rig, bool with_source) {
             "','v1','knows','pos',0.9,'2026-06-10T00:00:00Z',0.5,'{}',0.0,'2026-06-10T00:00:00Z',"
             "'user_input','consolidated','2026-06-10T00:00:00Z','2026-06-10T00:00:00Z')");
     }
+    for(const auto* id:{"conflict-a","conflict-b"}) ifc2_fixture::authorize(conn.raw(),id,"default",{"cog-self"});
     conn.exec("INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at) VALUES"
         "('actual-writer-case','default','conflict-a','conflict-b','conflicts_with',1.0,'2026-06-10T00:00:00Z')");
     auto q = rig.query(); q.subject_id = "topic"; q.predicate = "knows"; q.text = "alpha";
@@ -509,4 +511,94 @@ TEST(PlannerSourceLane, Pr1aOriginalOnlyReceiptIsSufficient) {
     EXPECT_EQ(r.receipt.sufficiency_status, Sufficiency::SUFFICIENT);
 }
 
+
+TEST(PlannerSourceLane, PayloadLookupIsOncePerEngramPerQueryAndNeverCrossQuery) {
+    Rig rig;
+    auto& conn = rig.adapter->connection();
+    for (const std::string id : {"engram-a", "engram-b"}) {
+        seed_engram(conn, id, {{"alice", "alpha"}, {"alice", "another"}});
+        grant_presence(*rig.adapter, id, {"alice", "cog-self"});
+    }
+    class InterleavedIndex final : public vector::SourceVectorIndex {
+    public:
+        void upsert(persistence::Connection&, const vector::SourceUnitKey&, const vector::SourceUnitMeta&,
+                    const std::vector<float>&, std::string_view, int) override {}
+        void erase(persistence::Connection&, std::string_view, std::string_view) override {}
+        std::vector<vector::SourceVectorHit> search(persistence::Connection&, const std::vector<float>&,
+                                                   int, const vector::SourceSearchScope&) override {
+            std::vector<vector::SourceVectorHit> hits;
+            for (const std::string clause : {"c0", "c1"}) {
+                for (const std::string id : {"engram-a", "engram-b"}) {
+                    vector::SourceVectorHit hit;
+                    hit.engram_ref = id; hit.clause_id = clause; hit.score = 0.9;
+                    hit.speaker = "alice"; hit.session_id = "scene-1";
+                    hits.push_back(std::move(hit));
+                }
+            }
+            return hits;
+        }
+    } index;
+    auto query = rig.query(); query.text = "alpha";
+    query.source_lane = rig.deps(); query.source_lane->index = &index;
+    int loads = 0;
+    sqlite3_trace_v2(conn.raw(), SQLITE_TRACE_STMT,
+        [](unsigned, void* ctx, void* statement, void*) {
+            const std::string sql = sqlite3_sql(static_cast<sqlite3_stmt*>(statement));
+            if (sql.starts_with("SELECT payload_inline, created_at FROM engrams")) ++*static_cast<int*>(ctx);
+            return 0;
+        }, &loads);
+    const auto first = rig.planner.run(query);
+    ASSERT_EQ(first.source_entries.size(), 4U);
+    EXPECT_EQ(loads, 2);
+    loads = 0;
+    const auto again = rig.planner.run(query);
+    EXPECT_EQ(first.context_pack, again.context_pack);
+    EXPECT_EQ(loads, 2);
+    // An erasure between queries must not reuse any cached source text.
+    ASSERT_TRUE(exec(conn, "UPDATE engrams SET erased_at='2026-12-01' WHERE id='engram-a'"));
+    const auto erased = rig.planner.run(query);
+    EXPECT_EQ(erased.source_entries.size(), 2U);
+    for (const auto& entry : erased.source_entries) EXPECT_EQ(entry.engram_ref, "engram-b");
+    sqlite3_trace_v2(conn.raw(), 0, nullptr, nullptr);
+}
+
+TEST(PlannerSourceLane, OnlineRouterReleasesCandidateAndByteLimits) {
+    Rig rig;auto& conn=rig.adapter->connection();
+    std::vector<Turn> turns;
+    for(int i=0;i<40;++i) turns.push_back({"alice","alpha "+std::to_string(i)+" "+std::string(1000,'z')});
+    seed_engram(conn,"router-source",turns);
+    struct Distinct64Embedder : embedding::EmbeddingAdapter {
+        embedding::EmbeddingResult embed(std::string_view) override {
+            std::vector<float> v(64, 0.0f);
+            v[0] = 1.0f;
+            return {std::move(v), 64, "distinct-64"};
+        }
+        int dim() const override { return 64; }
+        std::string model() const override { return "distinct-64"; }
+    } emb64;
+    for (int i = 0; i < 40; ++i) {
+        std::vector<float> v(64, 0.0f);
+        v[0] = 0.7f;
+        v[static_cast<std::size_t>(i + 1)] = 0.71414284f;
+        rig.source_index.upsert(
+            conn,
+            {"default", "router-source", "c" + std::to_string(i)},
+            {"alice", "scene-1", kObserved, "source_time"},
+            v, "distinct-64", 64);
+    }
+    cognizer::KnowledgeFrontier frontier(*rig.adapter);
+    frontier.record_presence_from_statement("default",{"cog-self"},"router-source","2026-01-01T00:00:00Z",conn);
+    auto q=rig.query();q.text="alpha";auto lane=rig.deps();
+    lane.embedder=&emb64;lane.dim=64;lane.model="distinct-64";
+    lane.k_source=30;lane.k_max=40;lane.chunk_byte_budget=32000;
+    q.source_lane=lane;const auto baseline=rig.planner.run(q);
+    EXPECT_LE(baseline.source_entries.size(),30U);
+    lane.budget_router_enabled=true;lane.budget_router_alpha=100000;
+    lane.budget_router_hard_cap=64000;q.source_lane=lane;
+    const auto routed=rig.planner.run(q);
+    EXPECT_EQ(routed.receipt.source_candidates,40);
+    EXPECT_GT(routed.source_entries.size(),30U);
+    EXPECT_LE(routed.context_pack.size(),64000U);
+    EXPECT_TRUE(routed.receipt.source_degraded_reason.empty());
+}
 }  // namespace starling::retrieval

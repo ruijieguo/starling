@@ -1,3 +1,5 @@
+#include <nlohmann/json.hpp>
+#include <cmath>
 // what_does_X_think_chain — arbitrary multi-order perception ToM. Generalizes the
 // order-2 observer intersection in mentalizing_think.cpp:42-53: holder = chain.back(),
 // observers = the rest; the answer is the holder's highest-position perceived state
@@ -6,6 +8,7 @@
 #include "starling/cognizer/cognizer_hub.hpp"
 #include "starling/cognizer/name_resolver.hpp"
 #include "starling/schema/normalize_theme.hpp"
+#include "starling/security/reader_policy.hpp"
 #include "starling/store/perception_state_store.hpp"
 
 #include <optional>
@@ -15,6 +18,7 @@
 #include <vector>
 #include <sqlite3.h>
 #include "starling/persistence/sqlite_handles.hpp"
+#include "starling/persistence/stmt.hpp"
 #include "starling/persistence/sqlite_helpers.hpp"
 
 namespace starling::tom::mentalizing {
@@ -25,7 +29,10 @@ StateBelief what_does_X_think_chain(
     const std::vector<std::string>& chain,
     std::string_view theme,
     std::string_view tenant,
-    std::string_view as_of) {
+    std::string_view as_of, double channel_trust) {
+    if (!std::isfinite(channel_trust) || channel_trust < 0 || channel_trust > 1) {
+        throw std::invalid_argument("relay trust must be in [0,1]");
+    }
     (void)frontier;  // parity with what_does_X_think (reserved for access checks)
     StateBelief out;
     if (chain.empty()) return out;
@@ -81,6 +88,62 @@ StateBelief what_does_X_think_chain(
             }
         }
 
+        std::set<std::string> trusted_relays;
+        if (channel_trust >= 0.5) {
+            security::ReaderPolicy relay_policy(conn, std::string(tenant), chain_n, std::string(as_of));
+            std::vector<std::string> chain_folded;
+            chain_folded.reserve(chain_n.size());
+            for (const auto& who : chain_n) {
+                chain_folded.push_back(cognizer::fold_internal_spaces(who));
+            }
+            persistence::Stmt relay(
+                conn.raw(),
+                "SELECT s.id, e.participants_json "
+                "  FROM statements s "
+                "  JOIN episodic_events e ON e.statement_id = s.id AND e.tenant_id = s.tenant_id "
+                " WHERE s.tenant_id = ?1 "
+                "   AND s.modality = 'occurred' "
+                "   AND s.predicate IN ('tell','inform') "
+                "   AND s.consolidation_state IN ('consolidated','archived') "
+                "   AND s.review_status NOT IN ('rejected','pending_review') "
+                "   AND (s.valid_from IS NULL OR s.valid_from = '' OR s.valid_from <= ?2) "
+                "   AND (s.valid_to   IS NULL OR s.valid_to   = '' OR s.valid_to   >  ?2) "
+                "   AND (s.observed_at IS NULL OR s.observed_at = '' OR s.observed_at <= ?2)");
+            relay.bind(tenant, as_of);
+            while (relay.step_row()) {
+                const auto* id_ptr = sqlite3_column_text(relay.raw(), 0);
+                if (id_ptr == nullptr) {
+                    continue;
+                }
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+                const std::string stmt_id(reinterpret_cast<const char*>(id_ptr));
+                if (!relay_policy.statement(stmt_id)) {
+                    continue;
+                }
+                const void* bytes = sqlite3_column_text(relay.raw(), 1);
+                auto parties = nlohmann::json::parse(
+                    bytes != nullptr ? static_cast<const char*>(bytes) : "[]", nullptr, false);
+                if (!parties.is_array()) {
+                    continue;
+                }
+                std::unordered_set<std::string> normalized_parties;
+                for (const auto& item : parties) {
+                    if (!item.is_string()) {
+                        continue;
+                    }
+                    const auto resolved = cognizer::resolve_cognizer(hub, tenant, item.get<std::string>());
+                    normalized_parties.insert(cognizer::fold_internal_spaces(resolved));
+                }
+                bool all = true;
+                for (const auto& who : chain_folded) {
+                    if (!normalized_parties.contains(who)) { all = false; break; }
+                }
+                if (all) {
+                    trusted_relays.insert(stmt_id);
+                }
+            }
+        }
+
         // Each observer's co-witness set: only the source_event_ids of events they
         // OBSERVED (non-hearsay). Observers reason from what they SAW, not what they
         // were told, so we exclude reported (tell/inform) rows here.
@@ -90,10 +153,11 @@ StateBelief what_does_X_think_chain(
             auto rows = ps.perceived_for_theme(tenant, chain_n[idx], theme_n, as_of);
             std::unordered_set<std::string> observed;
             for (const auto& obs_row : rows) {
-                if (!reported_ids.contains(obs_row.source_event_id)) {  // exclude hearsay
+                if (!reported_ids.contains(obs_row.source_event_id)||trusted_relays.contains(obs_row.source_event_id)) {  // exclude hearsay
                     observed.insert(obs_row.source_event_id);
                 }
             }
+            observed.insert(trusted_relays.begin(),trusted_relays.end());
             obs_sets.push_back(std::move(observed));
         }
 
@@ -113,7 +177,7 @@ StateBelief what_does_X_think_chain(
         for (auto it = h_rows.rbegin(); it != h_rows.rend(); ++it) {
             if (it->state_dim != dim) { continue; }
             // Skip hearsay rows when the holder has at least one first-hand observation.
-            if (holder_has_observation && reported_ids.contains(it->source_event_id)) { continue; }
+            if (holder_has_observation && reported_ids.contains(it->source_event_id)&&!trusted_relays.contains(it->source_event_id)) { continue; }
             bool in_all = true;
             for (const auto& observed_set : obs_sets) {
                 if (!observed_set.contains(it->source_event_id)) { in_all = false; break; }

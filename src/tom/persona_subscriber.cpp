@@ -112,6 +112,7 @@ int PersonaSubscriber::tick_one_batch(persistence::SqliteAdapter& adapter,
         affected.emplace(evt.tenant, subject);
     }
 
+    // IFC2: PersonaContainer derives source reader intersections and temporal slots.
     // 4. rebuild each affected subject's PersonaContainer from its consolidated,
     //    approved/review_requested statements. anchor_type is the trivial
     //    holder==subject mapping (spec locked "no allowlist").

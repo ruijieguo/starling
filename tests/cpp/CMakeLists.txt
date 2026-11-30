@@ -22,6 +22,10 @@ foreach(_gt_target IN ITEMS gtest gtest_main gmock gmock_main)
 endforeach()
 
 add_executable(starling_tests
+    test_ifc2.cpp
+    test_ifc2_p1.cpp
+    test_ifc2_hardening.cpp
+    test_m123_algorithms.cpp
     test_smoke.cpp
     test_profile_capability.cpp
     test_runtime_health.cpp

@@ -43,10 +43,16 @@ struct SourceLaneDeps {
     int         k_source = 30;
     int         k_max = 200;        // 迭代回填的硬上限
     int         chunk_byte_budget = 32000;   // 与 k_source 同源，见上
+    bool budget_router_enabled = false;
+    double budget_router_alpha = 10000.0; // frozen development calibration; never fit on a test batch
+    std::size_t budget_router_b_min = 26000;
+    std::size_t budget_router_b_max = 128000;
+    std::size_t budget_router_hard_cap = 128000;
 };
 
 struct PlannerQuery {
     std::string tenant_id;
+    std::vector<std::string> audience_parties; // output audience, includes querier and perspective
     std::string querier;                 // 谁在问(默认 self)
     std::string perspective;             // 从谁的视角;空 = querier
     QueryIntent intent = QueryIntent::FACT_LOOKUP;
@@ -55,6 +61,7 @@ struct PlannerQuery {
     std::string predicate;               // 结构化提示(可空)
     std::string target;                  // BELIEF_OF_OTHER/META_BELIEF/COMMON_GROUND 对方
     std::string as_of_iso8601;
+    bool bound_statements_by_as_of = false;
     int k = 10;
     std::string trace_id;
     std::string query_id;
@@ -64,6 +71,10 @@ struct PlannerQuery {
     AbstentionConfig abstention;
     std::optional<TemporalEvidenceRequest> temporal_evidence; // 默认关闭，只读来源顺序视图。
     std::optional<SourceLaneDeps>          source_lane;       // 默认 nullopt = 左脑关闭
+    bool include_episode_gists = false; // left P3 opt-in
+    std::size_t gist_top_k = 10;
+    std::size_t gist_byte_cap = 0; // 0 = 25% of total lane bytes; larger values are clamped
+    bool annotate_state_chains = false; // non-destructive P2 opt-in
 };
 
 struct PlannerEntryOut {
@@ -90,6 +101,8 @@ struct SourceEntryOut {
 // 左脑 lane 的配置校验；不合法即 throw std::invalid_argument。
 void validate_source_lane(const SourceLaneDeps& deps);
 
+struct RawFollowup { std::vector<SourceEntryOut> turns; std::size_t steps=0; };
+
 struct PlannerResult {
     std::vector<PlannerEntryOut> entries;
     std::vector<SourceEntryOut>  source_entries;   // 左脑 lane（lane 关闭时恒空）
@@ -110,6 +123,15 @@ class RetrievalPlanner {
 
     // 空 tenant/querier/as_of/query_id → throw std::invalid_argument。
     PlannerResult run(const PlannerQuery& q);
+    // Pure reads: no outbox, LLM, embedding service, migration or writes.
+    std::vector<SourceEntryOut> search_authorized_turns(const PlannerQuery& query,
+        std::string_view text,std::size_t limit=20);
+    std::vector<SourceEntryOut> expand_turn_window(const PlannerQuery& query,
+        std::string_view engram,std::string_view clause,int radius=2);
+    std::vector<SourceEntryOut> trace_entity_timeline(const PlannerQuery& query,
+        std::string_view entity,std::size_t limit=20);
+    RawFollowup followup_raw(const PlannerQuery& query,std::string_view text,
+        std::string_view engram={},std::string_view clause={},std::size_t limit=20);
 
  private:
     persistence::SqliteAdapter& adapter_;
