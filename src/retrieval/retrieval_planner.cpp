@@ -96,11 +96,9 @@ void push_filter(RetrievalScopeStep& step, std::string name, std::string value) 
 constexpr int kRrfK = 60;   // RRF 常数；用名次，不要求两路分数同分布
 
 // 从 payload 里取出该 clause 的原文；取不到返回 false（索引与 payload 错配）。
-bool unit_text_from_payload(std::string_view payload, std::string_view clause,
+bool unit_text_from_units(const nlohmann::json& units, std::string_view clause,
                             std::string* text_out) {
     try {
-        const auto units = nlohmann::json::parse(
-            extractor::claim_source_units(payload));
         for (const auto& unit : units) {
             if (unit.value("clause_id", std::string()) != clause) {
                 continue;
@@ -220,10 +218,14 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     PackContext pctx;
     pctx.querier = q.querier;
     const std::string cg_other = q.target.empty() ? perspective : q.target;
+    rc.common_ground_degenerate = cg_other == q.querier;
+    if (!rc.common_ground_degenerate) {
     for (const auto& e : tom::common_ground::query(adapter_, q.querier, cg_other,
                                                    q.tenant_id, q.as_of_iso8601)) {
         if (e.status == "grounded") pctx.common_ids.insert(e.statement_id);
         if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
+    }
+
     }
 
     // ── 3. plan:Intent→Path。────────────────────────────────────────────
@@ -314,6 +316,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
 }
         sql += extra_where;
         sql += kStableTail;
+        if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
         sql += (q.intent == QueryIntent::HISTORY)
                    ? " ORDER BY observed_at ASC LIMIT ?5"
                    : " ORDER BY observed_at DESC LIMIT ?5";
@@ -335,7 +338,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     };
     auto fetch_by_id = [&](const std::string& id, const SemanticScored* semantic_row=nullptr) {
         sqlite3_stmt* raw = nullptr;
-        const std::string sql = std::string(kSelectCols) +
+        std::string sql = std::string(kSelectCols) +
             "WHERE id = ?1 AND tenant_id = ?2" +
             (q.intent == QueryIntent::HISTORY
                 ? " AND holder_id = ?3"
@@ -343,6 +346,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                   " AND review_status NOT IN ('rejected','pending_review')"
                   " AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?9) "
                 : kStableTail);
+        if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             return;
 }
@@ -501,12 +505,17 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         // 的 payload 里、正文非空、且时间与 provenance 取权威元数据。
         std::vector<SourceEntryOut> verified;
         verified.reserve(source_hits.size());
-        std::string loaded_engram;
-        std::string loaded_payload;
+        struct CachedSource {
+            std::string payload;
+            nlohmann::json units;
+        };
+        // Query-scoped only: erasure/retention changes are observed on the next
+        // run. Missing or malformed payloads are cached as misses as well.
+        std::unordered_map<std::string, CachedSource> source_cache;
         for (auto& entry : source_hits) {
-            if (entry.engram_ref != loaded_engram) {
-                loaded_engram = entry.engram_ref;
-                loaded_payload.clear();
+            auto [cached, inserted] = source_cache.try_emplace(entry.engram_ref);
+            auto& loaded_payload = cached->second.payload;
+            if (inserted) {
                 sqlite3_stmt* raw = nullptr;
                 if (sqlite3_prepare_v2(db,
                         "SELECT payload_inline, created_at FROM engrams"
@@ -524,13 +533,21 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                         }
                     }
                 }
+                if (!loaded_payload.empty()) {
+                    try {
+                        cached->second.units = nlohmann::json::parse(
+                            extractor::claim_source_units(loaded_payload));
+                    } catch (const std::exception&) {
+                        cached->second.units = nullptr;
+                    }
+                }
             }
             if (loaded_payload.empty()) {
                 ++rc.source_rejected;
                 continue;
             }
             std::string text;
-            if (!unit_text_from_payload(loaded_payload, entry.clause_id, &text) || text.empty()) {
+            if (!unit_text_from_units(cached->second.units, entry.clause_id, &text) || text.empty()) {
                 ++rc.source_rejected;
                 continue;
             }
@@ -776,6 +793,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         entries.push_back(PackEntry{.label = label,
                                     .statement_id = cand.row.id,
                                     .line = render_line(cand.row, label),});
+        if (cand.row.review_status == "review_requested") {
+            rc.review_requested_ids.push_back(cand.row.id);
+        }
         record_claim_link(conn, rc, cand.row);
         out.entries.push_back(PlannerEntryOut{.row = std::move(cand.row),
                                               .score = breakdown.at(i).final_score,
