@@ -220,10 +220,14 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     PackContext pctx;
     pctx.querier = q.querier;
     const std::string cg_other = q.target.empty() ? perspective : q.target;
+    rc.common_ground_degenerate = cg_other == q.querier;
+    if (!rc.common_ground_degenerate) {
     for (const auto& e : tom::common_ground::query(adapter_, q.querier, cg_other,
                                                    q.tenant_id, q.as_of_iso8601)) {
         if (e.status == "grounded") pctx.common_ids.insert(e.statement_id);
         if (e.status == "recanted") pctx.recanted_ids.insert(e.statement_id);
+    }
+
     }
 
     // ── 3. plan:Intent→Path。────────────────────────────────────────────
@@ -314,6 +318,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
 }
         sql += extra_where;
         sql += kStableTail;
+        if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
         sql += (q.intent == QueryIntent::HISTORY)
                    ? " ORDER BY observed_at ASC LIMIT ?5"
                    : " ORDER BY observed_at DESC LIMIT ?5";
@@ -335,7 +340,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
     };
     auto fetch_by_id = [&](const std::string& id, const SemanticScored* semantic_row=nullptr) {
         sqlite3_stmt* raw = nullptr;
-        const std::string sql = std::string(kSelectCols) +
+        std::string sql = std::string(kSelectCols) +
             "WHERE id = ?1 AND tenant_id = ?2" +
             (q.intent == QueryIntent::HISTORY
                 ? " AND holder_id = ?3"
@@ -343,6 +348,7 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
                   " AND review_status NOT IN ('rejected','pending_review')"
                   " AND (valid_from IS NULL OR valid_from = '' OR valid_from <= ?9) "
                 : kStableTail);
+        if (q.bound_statements_by_as_of) { sql += " AND (observed_at IS NULL OR observed_at = '' OR observed_at <= ?9) "; }
         if (sqlite3_prepare_v2(db, sql.c_str(), -1, &raw, nullptr) != SQLITE_OK) {
             return;
 }
@@ -776,6 +782,9 @@ PlannerResult RetrievalPlanner::run(const PlannerQuery& q) {
         entries.push_back(PackEntry{.label = label,
                                     .statement_id = cand.row.id,
                                     .line = render_line(cand.row, label),});
+        if (cand.row.review_status == "review_requested") {
+            rc.review_requested_ids.push_back(cand.row.id);
+        }
         record_claim_link(conn, rc, cand.row);
         out.entries.push_back(PlannerEntryOut{.row = std::move(cand.row),
                                               .score = breakdown.at(i).final_score,

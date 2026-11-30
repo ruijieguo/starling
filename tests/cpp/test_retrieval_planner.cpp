@@ -2,6 +2,7 @@
 // statements(模式照 test_common_ground_read.cpp);StubEmbeddingAdapter
 // 走真语义路径零网络。
 #include "starling/retrieval/retrieval_planner.hpp"
+#include "starling/memory/memory_ops.hpp"
 
 #include "starling/embedding/embedding_adapter.hpp"
 #include "starling/persistence/migration_runner.hpp"
@@ -347,4 +348,74 @@ TEST(RetrievalPlanner, HistoryCycleTerminatesWithoutDuplicateRows) {
     EXPECT_EQ(history.receipt.candidate_counts.fetched, 2);
 }
 
+
+TEST(RetrievalPlanner, MissingPartnerDoesNotManufactureCommonGround) {
+    Rig rig;
+    insert_statement(rig.a->connection(), "pair", "cog-self", "Bob", "works", "AWS");
+    ASSERT_EQ(sqlite3_exec(rig.a->connection().raw(),
+        "INSERT INTO common_ground(id,tenant_id,statement_id,status,parties_json,created_at,updated_at)"
+        " VALUES('cg-pair','default','pair','grounded','[\"cog-self\",\"bob\"]','2026','2026')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    auto query = rig.q(QueryIntent::FACT_LOOKUP);
+    query.subject_id = "Bob"; query.predicate = "works";
+    auto plan = rig.planner.run(query);
+    ASSERT_EQ(plan.entries.size(), 1U);
+    EXPECT_NE(plan.entries[0].label, ContextPackLabel::COMMON);
+    query.target = "bob";
+    plan = rig.planner.run(query);
+    ASSERT_EQ(plan.entries.size(), 1U);
+    EXPECT_EQ(plan.entries[0].label, ContextPackLabel::COMMON);
+    query.target = "carol";
+    plan = rig.planner.run(query);
+    EXPECT_NE(plan.entries[0].label, ContextPackLabel::COMMON);
+    rig.idx.insert(rig.a->connection(), "pair", "default", rig.emb.embed("where works").vector);
+    memoryops::ConverseParams params;
+    params.tenant_id = "default"; params.holder_id = "cog-self";
+    params.created_at_iso8601 = kNow; params.message = "where works";
+    EXPECT_EQ(memoryops::converse_prepare(*rig.a, rig.semantic, params).context_pack.find("[COMMON]"), std::string::npos);
+    params.interlocutor = "bob";
+    EXPECT_NE(memoryops::converse_prepare(*rig.a, rig.semantic, params).context_pack.find("[COMMON]"), std::string::npos);
+    params.interlocutor = "carol";
+    EXPECT_EQ(memoryops::converse_prepare(*rig.a, rig.semantic, params).context_pack.find("[COMMON]"), std::string::npos);
+}
+
+TEST(RetrievalPlanner, ReviewRequestedIsDisclosedInReceiptWithoutChangingContext) {
+    Rig rig;
+    insert_statement(rig.a->connection(), "review", "cog-self", "Bob", "works", "AWS");
+    auto query = rig.q(QueryIntent::FACT_LOOKUP);
+    query.subject_id = "Bob"; query.predicate = "works";
+    const auto before = rig.planner.run(query);
+    ASSERT_EQ(sqlite3_exec(rig.a->connection().raw(),
+        "UPDATE statements SET review_status='review_requested' WHERE id='review'",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    const auto after = rig.planner.run(query);
+    EXPECT_EQ(before.context_pack, after.context_pack);
+    EXPECT_TRUE(before.receipt.review_requested_ids.empty());
+    EXPECT_EQ(after.receipt.review_requested_ids, std::vector<std::string>{"review"});
+}
+
+TEST(RetrievalPlanner, OptionalObservedAtUpperBoundKeepsLegacyDefault) {
+    Rig rig;
+    insert_statement(rig.a->connection(), "past", "cog-self", "Bob", "works", "past");
+    insert_statement(rig.a->connection(), "future", "cog-self", "Bob", "works", "future",
+                     "consolidated", 0.5, "2027-01-01T00:00:00Z");
+    auto query = rig.q(QueryIntent::FACT_LOOKUP);
+    query.subject_id = "Bob"; query.predicate = "works";
+    EXPECT_EQ(rig.planner.run(query).entries.size(), 2U);
+    query.bound_statements_by_as_of = true;
+    const auto result = rig.planner.run(query);
+    ASSERT_EQ(result.entries.size(), 1U);
+    EXPECT_EQ(result.entries[0].row.id, "past");
+    query.text = "where";
+    rig.idx.insert(rig.a->connection(), "past", "default", rig.emb.embed(query.text).vector);
+    rig.idx.insert(rig.a->connection(), "future", "default", rig.emb.embed(query.text).vector);
+    query.subject_id.clear(); query.predicate.clear();
+    EXPECT_EQ(rig.planner.run(query).entries.size(), 1U);
+    query.intent = QueryIntent::HISTORY;
+    ASSERT_EQ(sqlite3_exec(rig.a->connection().raw(),
+        "INSERT INTO statement_edges(id,tenant_id,src_id,dst_id,edge_kind,weight,created_at,metadata_json)"
+        " VALUES('future-edge','default','past','future','supersedes',1.0,'2026','{}')",
+        nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(rig.planner.run(query).entries.size(), 1U);
+}
 }  // namespace starling::retrieval
